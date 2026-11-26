@@ -22,7 +22,7 @@ namespace ninfer::ops::detail {
 namespace {
 
 using Hif4SmallTSchedule = Hif4MmaSchedule<16, 32, 1, 4, 3, 2>;
-using Hif4LargeTSchedule = Hif4MmaSchedule<64, 128, 2, 4, 2, 2>;
+using Hif4LargeTSchedule = Hif4MmaSchedule<64, 64, 2, 2, 2, 2>;
 
 template <int InputRows, int Threads = 256>
 __global__ __launch_bounds__(Threads, 2) void hif4_a8_quantize_kernel(

@@ -130,7 +130,7 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
         }
         for (int r = tid; r < BN; r += THREADS) {
             const int wrow = row_policy.weight_row(row_begin, r);
-            sM[r]          = weight_meta[static_cast<std::int64_t>(wrow) * TILES_K + k_tile];
+            cp_async<4, Cache::ca>(sM + r, weight_meta + static_cast<std::int64_t>(wrow) * TILES_K + k_tile);
         }
     };
 
