@@ -43,7 +43,15 @@ class Fp8RowFormat:
     name: str
 
 
-NumericFormat: TypeAlias = DirectFormat | QuantFormat | Nvfp4Format | Fp8RowFormat
+@dataclass(frozen=True, slots=True)
+class Hif4G64Format:
+    """HiFloat4 (S1P2 + E6M2/E1_8/E1_16) weights per 64-element K group."""
+
+    name: str
+    group_size: int
+
+
+NumericFormat: TypeAlias = DirectFormat | QuantFormat | Nvfp4Format | Fp8RowFormat | Hif4G64Format
 
 
 BF16 = DirectFormat("BF16", 2)
@@ -56,6 +64,7 @@ Q6G64_F16S = QuantFormat("Q6G64_F16S", 6, 64, -32, 31)
 W8G32_F16S = QuantFormat("W8G32_F16S", 8, 32, -127, 127)
 NVFP4 = Nvfp4Format("NVFP4", 16)
 FP8_E4M3FN_ROW_BF16S = Fp8RowFormat("FP8_E4M3FN_ROW_BF16S")
+HIF4_G64 = Hif4G64Format("HIF4_G64", 64)
 
 
 DIRECT_FORMATS = MappingProxyType(
@@ -71,8 +80,9 @@ NVFP4_FORMATS = MappingProxyType({NVFP4.name: NVFP4})
 FP8_ROW_FORMATS = MappingProxyType(
     {FP8_E4M3FN_ROW_BF16S.name: FP8_E4M3FN_ROW_BF16S}
 )
+HIF4_FORMATS = MappingProxyType({HIF4_G64.name: HIF4_G64})
 NUMERIC_FORMATS = MappingProxyType(
-    {**DIRECT_FORMATS, **QUANT_FORMATS, **NVFP4_FORMATS, **FP8_ROW_FORMATS}
+    {**DIRECT_FORMATS, **QUANT_FORMATS, **NVFP4_FORMATS, **FP8_ROW_FORMATS, **HIF4_FORMATS}
 )
 
 
@@ -157,6 +167,9 @@ __all__ = [
     "FP8_ROW_FORMATS",
     "FP32",
     "Fp8RowFormat",
+    "HIF4_FORMATS",
+    "HIF4_G64",
+    "Hif4G64Format",
     "I32",
     "NUMERIC_FORMATS",
     "NVFP4",

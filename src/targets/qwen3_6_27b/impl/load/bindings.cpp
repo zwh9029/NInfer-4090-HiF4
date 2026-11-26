@@ -40,6 +40,7 @@ NumericFormat endpoint_format(WeightsProfile weights_profile) {
     case WeightsProfile::Qwen36Nvfp4:
         return NumericFormat::W8G32_F16S;
     case WeightsProfile::Qwen38Nvfp4:
+    case WeightsProfile::Qwen38Hif4:
         return NumericFormat::FP8_E4M3FN_ROW_BF16S;
     }
     throw std::invalid_argument("qwen3_6_27b: invalid weights profile");
@@ -481,6 +482,39 @@ ArtifactLoadPlan bind_artifact(artifact::Binder& binder, WeightsProfile weights_
     case WeightsProfile::Qwen38Nvfp4:
         bind_qwen38_nvfp4_text_layers(binder, out);
         break;
+    case WeightsProfile::Qwen38Hif4: {
+        auto bind_auto = [&](std::string_view name, std::initializer_list<std::uint64_t> shape) {
+            const NumericFormat fmt = binder.tensor_format(name);
+            if (fmt != NumericFormat::FP8_E4M3FN_ROW_BF16S && fmt != NumericFormat::HIF4_G64) {
+                throw artifact::ArtifactError(std::string(name) + ": expected FP8 or HIF4_G64");
+            }
+            return bind_weight(binder, name, fmt, shape);
+        };
+        for (std::size_t layer = 0; layer < kTextLayers; ++layer) {
+            TextLayerPlan& target = out.text_layers[layer];
+            const std::string prefix = "text/layers/" + std::to_string(layer) + "/";
+            target.input_norm = artifact::bind_device_tensor(binder, prefix + "input_norm", NumericFormat::BF16, {5120});
+            target.is_full_attention = is_full_layer(layer);
+            if (target.is_full_attention) {
+                target.attention.projection = FusedAttentionProjectionPlan{.query_key_gate_value = bind_auto(prefix + "attention/query_key_gate_value", {14336, 5120})};
+                target.attention.query_norm = artifact::bind_device_tensor(binder, prefix + "attention/query_norm", NumericFormat::BF16, {256});
+                target.attention.key_norm = artifact::bind_device_tensor(binder, prefix + "attention/key_norm", NumericFormat::BF16, {256});
+                target.attention.output = bind_auto(prefix + "attention/output", {5120, 6144});
+            } else {
+                target.gdn.a_log = artifact::bind_device_tensor(binder, prefix + "gdn/a_log", NumericFormat::FP32, {48});
+                target.gdn.dt_bias = artifact::bind_device_tensor(binder, prefix + "gdn/dt_bias", NumericFormat::FP32, {48});
+                target.gdn.convolution = artifact::bind_device_tensor(binder, prefix + "gdn/convolution", NumericFormat::BF16, {4, 10240});
+                target.gdn.control_projection = FusedGdnControlProjectionPlan{.a_b_projection = bind_weight(binder, prefix + "gdn/a_b_projection", NumericFormat::BF16, {96, 5120})};
+                target.gdn.input_projection = FusedGdnInputProjectionPlan{.query_key_value_z = bind_auto(prefix + "gdn/query_key_value_z", {16384, 5120})};
+                target.gdn.norm = artifact::bind_device_tensor(binder, prefix + "gdn/norm", NumericFormat::BF16, {128});
+                target.gdn.output = bind_auto(prefix + "gdn/output", {5120, 6144});
+            }
+            target.post_attention_norm = artifact::bind_device_tensor(binder, prefix + "post_attention_norm", NumericFormat::BF16, {5120});
+            target.mlp.gate_up = bind_auto(prefix + "mlp/gate_up", {34816, 5120});
+            target.mlp.down = bind_auto(prefix + "mlp/down", {5120, 17408});
+        }
+        break;
+    }
     default:
         throw std::invalid_argument("qwen3_6_27b: invalid weights profile");
     }
@@ -490,11 +524,13 @@ ArtifactLoadPlan bind_artifact(artifact::Binder& binder, WeightsProfile weights_
     const artifact::TensorPlacement proposal_placement =
         features.optimized_proposal() ? artifact::TensorPlacement::Device
                                       : artifact::TensorPlacement::ValidateOnly;
-    out.draft_head = artifact::bind_tensor(binder, "text/draft_head", NumericFormat::Q4G64_F16S,
-                                           {131072, 5120}, proposal_placement);
-    out.draft_head_token_ids = artifact::bind_tensor(
-        binder, "text/draft_head_token_ids", NumericFormat::I32, {131072}, proposal_placement);
-    validate_draft_ids(binder, out.draft_head_token_ids);
+    if (weights_profile != WeightsProfile::Qwen38Hif4 || binder.contains("text/draft_head")) {
+        out.draft_head = artifact::bind_tensor(binder, "text/draft_head", NumericFormat::Q4G64_F16S, {131072, 5120}, proposal_placement);
+        out.draft_head_token_ids = artifact::bind_tensor(binder, "text/draft_head_token_ids", NumericFormat::I32, {131072}, proposal_placement);
+        validate_draft_ids(binder, out.draft_head_token_ids);
+    } else if (features.optimized_proposal()) {
+        throw artifact::ArtifactError("draft_head requested but absent");
+    }
 
     const artifact::TensorPlacement mtp_placement = features.mtp()
                                                         ? artifact::TensorPlacement::Device
@@ -503,6 +539,7 @@ ArtifactLoadPlan bind_artifact(artifact::Binder& binder, WeightsProfile weights_
                               std::initializer_list<std::uint64_t> shape) {
         return artifact::bind_tensor(binder, name, format, shape, mtp_placement);
     };
+    if (weights_profile != WeightsProfile::Qwen38Hif4 || binder.contains("mtp/input_projection")) {
     out.mtp.input_projection =
         bind_mtp("mtp/input_projection", NumericFormat::W8G32_F16S, {5120, 10240});
     out.mtp.embedding_norm       = bind_mtp("mtp/embedding_norm", NumericFormat::BF16, {5120});
@@ -523,10 +560,12 @@ ArtifactLoadPlan bind_artifact(artifact::Binder& binder, WeightsProfile weights_
         .object = bind_mtp("mtp/layer/mlp/down", NumericFormat::W8G32_F16S, {5120, 17408}),
         .format = NumericFormat::W8G32_F16S};
     out.mtp.final_norm = bind_mtp("mtp/final_norm", NumericFormat::BF16, {5120});
+    } else if (features.mtp()) { throw artifact::ArtifactError("mtp requested but absent"); }
 
     const artifact::TensorPlacement vision_placement =
         features.vision ? artifact::TensorPlacement::Device
                         : artifact::TensorPlacement::ValidateOnly;
+    if (weights_profile != WeightsProfile::Qwen38Hif4 || binder.contains("vision/merger/fc2")) {
     out.vision_backbone     = qwen3_6::bind_vision_backbone(binder, vision_placement);
     out.vision_merger_input = qwen3_6::bind_vision_merger_input(binder, vision_placement);
     out.vision_merger_fc2   = artifact::bind_tensor(
@@ -534,6 +573,7 @@ ArtifactLoadPlan bind_artifact(artifact::Binder& binder, WeightsProfile weights_
     out.vision_merger_fc2_bias = artifact::bind_tensor(
         binder, "vision/merger/fc2_bias", NumericFormat::BF16, {5120}, vision_placement);
     out.vision_merger_norm = qwen3_6::bind_vision_merger_norm(binder, vision_placement);
+    } else if (features.vision) { throw artifact::ArtifactError("vision requested but absent"); }
 
     const bool has_dflash2 = binder.contains("dflash2/feature_projection");
     if (features.dflash2() && !has_dflash2) {

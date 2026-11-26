@@ -57,6 +57,7 @@ ops::LinearPolicy text_policy(const Weight& weight) {
     case QType::NVFP4:
         return kNvfp4TextPolicy;
     case QType::FP8_E4M3FN_ROW_BF16S:
+    case QType::HIF4_G64:
         return kFp8TextPolicy;
     default:
         return ops::LinearPolicy::A16Only;
@@ -393,6 +394,7 @@ std::size_t Variant::attention_projection_workspace_capacity_bytes(WeightsProfil
         return ops::attn_input_proj_workspace_capacity_bytes(
             QType::NVFP4, 14336, TextConfig::hidden, kNvfp4TextPolicy, first, last);
     case WeightsProfile::Qwen38Nvfp4:
+    case WeightsProfile::Qwen38Hif4:
         return ops::attn_input_proj_workspace_capacity_bytes(
             QType::FP8_E4M3FN_ROW_BF16S, 14336, TextConfig::hidden, kFp8TextPolicy, first, last);
     }
@@ -414,6 +416,7 @@ std::size_t Variant::attention_output_projection_workspace_capacity_bytes(
                                                         TextConfig::query_size, kNvfp4TextPolicy,
                                                         first, last);
     case WeightsProfile::Qwen38Nvfp4:
+    case WeightsProfile::Qwen38Hif4:
         return ops::linear_add_workspace_capacity_bytes(QType::FP8_E4M3FN_ROW_BF16S,
                                                         TextConfig::hidden, TextConfig::query_size,
                                                         kFp8TextPolicy, first, last);
@@ -435,8 +438,10 @@ std::size_t Variant::gdn_input_projection_workspace_capacity_bytes(WeightsProfil
         return ops::gdn_input_proj_workspace_capacity_bytes(QType::NVFP4, 16384, TextConfig::hidden,
                                                             kNvfp4TextPolicy, first, last);
     case WeightsProfile::Qwen38Nvfp4:
-        return ops::gdn_input_proj_workspace_capacity_bytes(
-            QType::FP8_E4M3FN_ROW_BF16S, 16384, TextConfig::hidden, kFp8TextPolicy, first, last);
+    case WeightsProfile::Qwen38Hif4:
+        return std::max(
+            ops::gdn_input_proj_workspace_capacity_bytes(QType::FP8_E4M3FN_ROW_BF16S, 16384, TextConfig::hidden, kFp8TextPolicy, first, last),
+            ops::gdn_input_proj_workspace_capacity_bytes(QType::HIF4_G64, 16384, TextConfig::hidden, kFp8TextPolicy, first, last));
     }
     throw std::logic_error("invalid 27B weights profile");
 }
@@ -458,10 +463,12 @@ std::size_t Variant::gdn_input_projection_snapshot_workspace_capacity_bytes(
                             QType::NVFP4, 16384, TextConfig::hidden, kNvfp4TextPolicy, batch_size,
                             first, last));
     case WeightsProfile::Qwen38Nvfp4:
-        return std::max(kMinimumLeafWorkspaceBytes,
-                        ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
-                            QType::FP8_E4M3FN_ROW_BF16S, 16384, TextConfig::hidden, kFp8TextPolicy,
-                            batch_size, first, last));
+    case WeightsProfile::Qwen38Hif4:
+        return std::max({
+            kMinimumLeafWorkspaceBytes,
+            ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(QType::FP8_E4M3FN_ROW_BF16S, 16384, TextConfig::hidden, kFp8TextPolicy, batch_size, first, last),
+            ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(QType::HIF4_G64, 16384, TextConfig::hidden, kFp8TextPolicy, batch_size, first, last),
+        });
     }
     throw std::logic_error("invalid 27B weights profile");
 }
@@ -483,10 +490,12 @@ std::size_t Variant::gdn_input_projection_record_workspace_capacity_bytes(
                             QType::NVFP4, 16384, TextConfig::hidden, kNvfp4TextPolicy, batch_size,
                             first, last));
     case WeightsProfile::Qwen38Nvfp4:
-        return std::max(kMinimumLeafWorkspaceBytes,
-                        ops::gdn_input_proj_conv_record_workspace_capacity_bytes(
-                            QType::FP8_E4M3FN_ROW_BF16S, 16384, TextConfig::hidden, kFp8TextPolicy,
-                            batch_size, first, last));
+    case WeightsProfile::Qwen38Hif4:
+        return std::max({
+            kMinimumLeafWorkspaceBytes,
+            ops::gdn_input_proj_conv_record_workspace_capacity_bytes(QType::FP8_E4M3FN_ROW_BF16S, 16384, TextConfig::hidden, kFp8TextPolicy, batch_size, first, last),
+            ops::gdn_input_proj_conv_record_workspace_capacity_bytes(QType::HIF4_G64, 16384, TextConfig::hidden, kFp8TextPolicy, batch_size, first, last),
+        });
     }
     throw std::logic_error("invalid 27B weights profile");
 }
@@ -506,9 +515,10 @@ std::size_t Variant::gdn_output_projection_workspace_capacity_bytes(WeightsProfi
         return ops::linear_add_workspace_capacity_bytes(
             QType::NVFP4, TextConfig::hidden, TextConfig::value_dim, kNvfp4TextPolicy, first, last);
     case WeightsProfile::Qwen38Nvfp4:
-        return ops::linear_add_workspace_capacity_bytes(QType::FP8_E4M3FN_ROW_BF16S,
-                                                        TextConfig::hidden, TextConfig::value_dim,
-                                                        kFp8TextPolicy, first, last);
+    case WeightsProfile::Qwen38Hif4:
+        return std::max(
+            ops::linear_add_workspace_capacity_bytes(QType::FP8_E4M3FN_ROW_BF16S, TextConfig::hidden, TextConfig::value_dim, kFp8TextPolicy, first, last),
+            ops::linear_add_workspace_capacity_bytes(QType::HIF4_G64, TextConfig::hidden, TextConfig::value_dim, kFp8TextPolicy, first, last));
     }
     throw std::logic_error("invalid 27B weights profile");
 }
@@ -532,11 +542,14 @@ std::size_t Variant::post_mixer_workspace_capacity_bytes(WeightsProfile weights_
         return post_mixer_workspace_bytes(QType::NVFP4, QType::NVFP4, kNvfp4TextPolicy, first,
                                           last);
     case WeightsProfile::Qwen38Nvfp4: {
-        const std::size_t nvfp4 =
-            post_mixer_workspace_bytes(QType::NVFP4, QType::NVFP4, kNvfp4TextPolicy, first, last);
-        const std::size_t fp8 = post_mixer_workspace_bytes(
-            QType::FP8_E4M3FN_ROW_BF16S, QType::FP8_E4M3FN_ROW_BF16S, kFp8TextPolicy, first, last);
+        const std::size_t nvfp4 = post_mixer_workspace_bytes(QType::NVFP4, QType::NVFP4, kNvfp4TextPolicy, first, last);
+        const std::size_t fp8   = post_mixer_workspace_bytes(QType::FP8_E4M3FN_ROW_BF16S, QType::FP8_E4M3FN_ROW_BF16S, kFp8TextPolicy, first, last);
         return std::max(nvfp4, fp8);
+    }
+    case WeightsProfile::Qwen38Hif4: {
+        const std::size_t hif4 = post_mixer_workspace_bytes(QType::HIF4_G64, QType::HIF4_G64, kFp8TextPolicy, first, last);
+        const std::size_t fp8  = post_mixer_workspace_bytes(QType::FP8_E4M3FN_ROW_BF16S, QType::FP8_E4M3FN_ROW_BF16S, kFp8TextPolicy, first, last);
+        return std::max(hif4, fp8);
     }
     }
     throw std::invalid_argument("qwen3_6_27b: invalid weights profile");

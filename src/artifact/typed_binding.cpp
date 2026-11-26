@@ -25,6 +25,8 @@ StorageLayout storage_layout_for(NumericFormat format) {
         return StorageLayout::BlockScaleK16M128x4V1;
     case NumericFormat::FP8_E4M3FN_ROW_BF16S:
         return StorageLayout::RowScaleV1;
+    case NumericFormat::HIF4_G64:
+        return StorageLayout::Hif4G64V1;
     }
     throw std::logic_error("unhandled numeric format");
 }
@@ -49,6 +51,8 @@ QType qtype_for(NumericFormat format) {
         return QType::NVFP4;
     case NumericFormat::FP8_E4M3FN_ROW_BF16S:
         return QType::FP8_E4M3FN_ROW_BF16S;
+    case NumericFormat::HIF4_G64:
+        return QType::HIF4_G64;
     }
     throw std::logic_error("unhandled numeric format");
 }
@@ -188,6 +192,19 @@ Weight materialized_weight(const MaterializedArtifact& materialized, ObjectHandl
     }
     if (storage_layout_for(format) == StorageLayout::RowScaleV1) {
         return row_scale_weight(materialized, handle, format, rows, columns);
+    }
+    if (storage_layout_for(format) == StorageLayout::Hif4G64V1) {
+        const std::array<std::uint64_t, 2> shape = {static_cast<std::uint64_t>(rows), static_cast<std::uint64_t>(columns)};
+        const Hif4G64Geometry g = hif4_g64_geometry(format, shape);
+        const auto* bytes = static_cast<const std::byte*>(materialized.device_data(handle));
+        Weight out{};
+        out.payload = bytes; out.payload_bytes = g.encoded_bytes;
+        out.qtype = QType::HIF4_G64; out.layout = QuantLayout::Hif4G64;
+        out.group_size = 64; out.group = 64; out.scale_dtype = DType::I32;
+        out.qdata = bytes; out.scales = bytes + g.meta_plane_offset;
+        out.n = rows; out.k = columns; out.ndim = 2;
+        out.shape[0] = rows; out.shape[1] = columns; out.padded_shape[0] = rows; out.padded_shape[1] = columns;
+        return out;
     }
     return row_split_weight(materialized, handle, format, rows, columns);
 }

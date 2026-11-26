@@ -3,6 +3,8 @@
 #include "ops/linear_add/bf16/bf16_linear_add_plan.h"
 #include "ops/linear/fp8/fp8_config.h"
 #include "ops/linear/fp8/fp8_format.h"
+#include "ops/linear/hif4/hif4_dispatch.h"
+#include "ops/linear/hif4/hif4_format.h"
 #include "ops/linear/nvfp4/nvfp4_config.h"
 #include "ops/linear/nvfp4/nvfp4_format.h"
 #include "ops/linear_add/fp8/fp8_linear_add_plan.h"
@@ -130,6 +132,12 @@ std::size_t linear_add_workspace_capacity_bytes(QType qtype, std::int32_t output
         return detail::fp8_linear_add_workspace_capacity_bytes(output_rows, input_rows, policy,
                                                                min_tokens, max_tokens);
     }
+    if (qtype == QType::HIF4_G64) {
+        if (!((output_rows == 5120 && input_rows == 6144) || (output_rows == 5120 && input_rows == 17408))) {
+            throw std::invalid_argument("linear_add workspace: unsupported HiF4 shape");
+        }
+        return detail::hif4_a8_workspace_capacity_bytes(max_tokens, input_rows);
+    }
     throw std::invalid_argument("linear_add workspace: unsupported weight format");
 }
 
@@ -217,6 +225,10 @@ void linear_add(const Tensor& x, const Weight& w, Tensor& residual_out, LinearPo
             throw std::invalid_argument("linear_add: NVFP4 requires 16-byte x/residual alignment");
         }
         detail::nvfp4_linear_add_dispatch(x, w, residual_out, policy, ws, stream);
+        return;
+    }
+    if (w.qtype == QType::HIF4_G64) {
+        detail::hif4_linear_add_dispatch(x, w, residual_out, policy, ws, stream);
         return;
     }
 

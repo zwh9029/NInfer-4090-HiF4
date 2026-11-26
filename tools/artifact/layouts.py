@@ -21,6 +21,7 @@ import torch
 from .numeric import (
     DirectFormat,
     Fp8RowFormat,
+    Hif4G64Format,
     Nvfp4Format,
     NumericFormat,
     QuantFormat,
@@ -116,6 +117,11 @@ ROW_SCALE_V1 = Layout(
     256,
     frozenset(("FP8_E4M3FN_ROW_BF16S",)),
 )
+HIF4_G64_V1 = Layout(
+    "hif4-g64-v1",
+    256,
+    frozenset(("HIF4_G64",)),
+)
 
 LAYOUTS = MappingProxyType(
     {
@@ -125,6 +131,7 @@ LAYOUTS = MappingProxyType(
             ROW_SPLIT_K128_V1,
             BLOCKSCALE_K16_M128X4_V1,
             ROW_SCALE_V1,
+            HIF4_G64_V1,
         )
     }
 )
@@ -299,6 +306,13 @@ def encoded_size(
         if not isinstance(numeric_spec, Fp8RowFormat):
             raise ValueError("row-scale-v1 requires a row-scaled FP8 format")
         return row_scale_geometry(numeric_spec, shape).payload_bytes
+    if layout_spec is HIF4_G64_V1:
+        if not isinstance(numeric_spec, Hif4G64Format):
+            raise ValueError("hif4-g64-v1 requires HIF4_G64")
+        n, k = _shape(shape, rank=2)
+        if k % 64 != 0: raise ValueError("hif4-g64-v1 requires K % 64 == 0")
+        code_bytes = n * (k // 2)
+        return align_up(code_bytes, PLANE_ALIGNMENT) + n * (k // 64) * 4
     raise ValueError(f"unsupported tensor layout: {layout_spec.name!r}")
 
 

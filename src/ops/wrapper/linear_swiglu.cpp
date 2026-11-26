@@ -1,6 +1,8 @@
 #include "ninfer/ops/linear_swiglu.h"
 
 #include "ops/linear/fp8/fp8_format.h"
+#include "ops/linear/hif4/hif4_dispatch.h"
+#include "ops/linear/hif4/hif4_format.h"
 #include "ops/linear/nvfp4/nvfp4_format.h"
 #include "ops/linear_swiglu/fp8/fp8_linear_swiglu_plan.h"
 #include "ops/linear_swiglu/nvfp4/nvfp4_linear_swiglu_plan.h"
@@ -57,6 +59,9 @@ std::size_t linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gat
     if (qtype == QType::FP8_E4M3FN_ROW_BF16S && gate_up_rows == 34816 && input_rows == 5120) {
         return detail::fp8_linear_swiglu_workspace_capacity_bytes(policy, min_tokens, max_tokens);
     }
+    if (qtype == QType::HIF4_G64 && gate_up_rows == 34816 && input_rows == 5120) {
+        return detail::hif4_a8_workspace_capacity_bytes(max_tokens, input_rows);
+    }
     throw std::invalid_argument("linear_swiglu workspace: unsupported weight format");
 }
 
@@ -104,6 +109,10 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, L
                            gate_up_weight.group_size == 32 && gate_up_weight.group == 32 &&
                            gate_up_weight.qhigh == nullptr &&
                            gate_up_weight.high_plane_bytes == 0 && common_row_split;
+    if (large_shape && gate_up_weight.qtype == QType::HIF4_G64) {
+        detail::hif4_linear_swiglu_dispatch(x, gate_up_weight, out, policy, ws, stream);
+        return;
+    }
     const bool nvfp4_weight = large_shape && gate_up_weight.qtype == QType::NVFP4;
     const bool fp8_weight   = large_shape && gate_up_weight.qtype == QType::FP8_E4M3FN_ROW_BF16S;
     if (!q4_weight && !w8_weight && !nvfp4_weight && !fp8_weight) {

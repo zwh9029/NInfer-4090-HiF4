@@ -28,6 +28,7 @@ enum class NumericFormat {
     W8G32_F16S,
     NVFP4,
     FP8_E4M3FN_ROW_BF16S,
+    HIF4_G64,
 };
 
 enum class StorageLayout {
@@ -35,6 +36,7 @@ enum class StorageLayout {
     RowSplitK128V1,
     BlockScaleK16M128x4V1,
     RowScaleV1,
+    Hif4G64V1,
 };
 
 enum class ResourceEncoding {
@@ -92,6 +94,17 @@ struct RowScaleGeometry {
 };
 
 RowScaleGeometry row_scale_geometry(NumericFormat format, std::span<const std::uint64_t> shape);
+
+struct Hif4G64Geometry {
+    std::uint64_t rows              = 0;
+    std::uint64_t columns           = 0;
+    std::uint64_t code_plane_bytes  = 0;
+    std::uint64_t meta_plane_offset = 0;
+    std::uint64_t meta_plane_bytes  = 0;
+    std::uint64_t encoded_bytes     = 0;
+};
+
+Hif4G64Geometry hif4_g64_geometry(NumericFormat format, std::span<const std::uint64_t> shape);
 
 struct TensorDescriptor {
     std::string name;

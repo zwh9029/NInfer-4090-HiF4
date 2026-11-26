@@ -12,6 +12,8 @@
 #include "ops/gdn_input_proj/w8/w8_gdn_input_plan.h"
 #include "ops/linear/fp8/fp8_config.h"
 #include "ops/linear/fp8/fp8_format.h"
+#include "ops/linear/hif4/hif4_dispatch.h"
+#include "ops/linear/hif4/hif4_format.h"
 #include "ops/linear/nvfp4/nvfp4_config.h"
 #include "ops/linear/nvfp4/nvfp4_format.h"
 
@@ -311,6 +313,11 @@ void dispatch_single_parent(const Tensor& x, const Weight& weight, Tensor& qkv, 
         detail::nvfp4_gdn_input_dispatch(x, weight, qkv, z, policy, workspace, stream);
         return;
     }
+    if (weight.qtype == QType::HIF4_G64) {
+        if (workspace == nullptr) { throw std::invalid_argument("hif4 gdn_input_proj: workspace required"); }
+        detail::hif4_gdn_input_dispatch(x, weight, qkv, z, policy, *workspace, stream);
+        return;
+    }
 
     if (weight.qtype == QType::FP8_E4M3FN_ROW_BF16S) {
         constexpr std::int32_t kHidden  = 5120;
@@ -467,6 +474,18 @@ void dispatch_single_parent_snapshot(const Tensor& x, const Weight& weight,
                                             value, z, policy, workspace, stream);
         return;
     }
+    if (weight.qtype == QType::HIF4_G64) {
+        const ConvGeometry geometry = require_snapshot_input(x, 5120);
+        detail::validate_hif4_weight(weight, "hif4 gdn_input_proj_conv_snapshot");
+        compose_batched_snapshot(x, conv_weight, conv_states, valid_columns,
+                                 initial_state_slots, snapshot_base_slots, query, key, value, z,
+                                 2048, 2048, 6144, geometry, workspace, stream,
+                                 [&](const Tensor& x_flat, Tensor& projected, Tensor& z_flat) {
+                                     gdn_input_proj(x_flat, weight, projected, z_flat, policy,
+                                                    workspace, stream);
+                                 });
+        return;
+    }
 
     if (weight.qtype == QType::FP8_E4M3FN_ROW_BF16S) {
         constexpr std::int32_t kHidden     = 5120;
@@ -575,6 +594,17 @@ void dispatch_single_parent_record(const Tensor& x, const Weight& weight, const 
                                    cudaStream_t stream) {
     validate_policy(policy);
 
+    if (weight.qtype == QType::HIF4_G64) {
+        const ConvGeometry geometry = require_record_input(x, 5120);
+        detail::validate_hif4_weight(weight, "hif4 gdn_input_proj_conv_record");
+        compose_record(x, conv_weight, conv_states, valid_columns, initial_state_slots,
+                       conv_record, query, key, value, z, geometry, workspace, stream,
+                       [&](const Tensor& x_flat, Tensor& record_flat, Tensor& z_flat) {
+                           gdn_input_proj(x_flat, weight, record_flat, z_flat, policy,
+                                          workspace, stream);
+                       });
+        return;
+    }
     if (weight.qtype == QType::NVFP4) {
         constexpr std::int32_t kHidden     = 5120;
         constexpr std::int32_t kQueryRows  = 2048;
@@ -791,6 +821,9 @@ std::size_t gdn_input_proj_workspace_capacity_bytes(QType parent_qtype, std::int
         }
         return detail::fp8_gdn_input_workspace_capacity_bytes(policy, min_tokens, max_tokens);
     }
+    if (parent_qtype == QType::HIF4_G64 && parent_rows == 16384 && input_rows == 5120) {
+        return detail::hif4_a8_workspace_capacity_bytes(max_tokens, input_rows);
+    }
     if (parent_qtype == QType::W8G32_F16S && parent_rows == 12288 && input_rows == 2048 &&
         policy == LinearPolicy::A16Only) {
         (void)detail::w8_gdn_input_resolve_plan(
@@ -866,6 +899,11 @@ std::size_t gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
         return detail::fp8_gdn_snapshot_workspace_capacity_bytes(policy, batch_size, min_width,
                                                                  max_width);
     }
+    if (parent_qtype == QType::HIF4_G64 && parent_rows == 16384 && input_rows == 5120) {
+        const std::int32_t aggregate_columns = batch_size * max_width;
+        const std::size_t proj_ws = detail::hif4_a8_workspace_capacity_bytes(aggregate_columns, input_rows);
+        return composed_snapshot_capacity(10240, aggregate_columns, proj_ws);
+    }
     if (parent_qtype != QType::NVFP4 || parent_rows != detail::Nvfp4GdnInputGeometry::kOutputRows ||
         input_rows != detail::Nvfp4GdnInputGeometry::kInputRows) {
         throw std::invalid_argument(
@@ -915,6 +953,9 @@ std::size_t gdn_input_proj_conv_record_workspace_capacity_bytes(
         (policy == LinearPolicy::A16Only || policy == LinearPolicy::AllowA8)) {
         return detail::fp8_gdn_record_workspace_capacity_bytes(policy, batch_size, min_width,
                                                                max_width);
+    }
+    if (parent_qtype == QType::HIF4_G64 && parent_rows == 16384 && input_rows == 5120) {
+        return detail::hif4_a8_workspace_capacity_bytes(batch_size * max_width, input_rows);
     }
     if (parent_qtype != QType::NVFP4 || parent_rows != detail::Nvfp4GdnInputGeometry::kOutputRows ||
         input_rows != detail::Nvfp4GdnInputGeometry::kInputRows ||

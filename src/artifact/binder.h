@@ -42,6 +42,7 @@ public:
     explicit Binder(const Reader& reader);
 
     [[nodiscard]] bool has_object(std::string_view name) const noexcept;
+    [[nodiscard]] NumericFormat tensor_format(std::string_view name) const;
 
     ObjectHandle require_tensor(std::string_view name, NumericFormat format, StorageLayout layout,
                                 std::span<const std::uint64_t> shape);

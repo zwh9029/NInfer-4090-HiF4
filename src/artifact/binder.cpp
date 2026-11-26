@@ -26,6 +26,14 @@ Binder::Binder(const Reader& reader)
     materialization_.object_count = reader.objects().size();
 }
 
+NumericFormat Binder::tensor_format(std::string_view name) const {
+    const ObjectDescriptor* obj = reader_.find(name);
+    if (!obj || !std::holds_alternative<TensorDescriptor>(*obj)) {
+        throw ArtifactError(std::string("missing tensor: ") + std::string(name));
+    }
+    return std::get<TensorDescriptor>(*obj).format;
+}
+
 bool Binder::has_object(std::string_view name) const noexcept {
     return reader_.find(name) != nullptr;
 }

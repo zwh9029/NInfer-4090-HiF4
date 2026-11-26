@@ -82,6 +82,8 @@ std::string_view format_name(NumericFormat format) noexcept {
         return "NVFP4";
     case NumericFormat::FP8_E4M3FN_ROW_BF16S:
         return "FP8_E4M3FN_ROW_BF16S";
+    case NumericFormat::HIF4_G64:
+        return "HIF4_G64";
     }
     return {};
 }
@@ -96,6 +98,8 @@ std::string_view layout_name(StorageLayout layout) noexcept {
         return "blockscale-k16-m128x4-v1";
     case StorageLayout::RowScaleV1:
         return "row-scale-v1";
+    case StorageLayout::Hif4G64V1:
+        return "hif4-g64-v1";
     }
     return {};
 }
@@ -137,6 +141,9 @@ std::uint64_t tensor_encoded_size(StorageLayout layout, NumericFormat format,
     }
     if (layout == StorageLayout::RowScaleV1) {
         return row_scale_geometry(format, shape).encoded_bytes;
+    }
+    if (layout == StorageLayout::Hif4G64V1) {
+        return hif4_g64_geometry(format, shape).encoded_bytes;
     }
     throw ArtifactError("unknown tensor layout");
 }
@@ -213,6 +220,21 @@ RowScaleGeometry row_scale_geometry(NumericFormat format, std::span<const std::u
     out.scale_plane_bytes = checked_mul(out.rows, 2, "FP8 scale plane bytes");
     out.encoded_bytes =
         checked_add(out.scale_plane_offset, out.scale_plane_bytes, "FP8 tensor encoded size");
+    return out;
+}
+
+Hif4G64Geometry hif4_g64_geometry(NumericFormat format, std::span<const std::uint64_t> shape) {
+    if (format != NumericFormat::HIF4_G64) { throw ArtifactError("hif4-g64-v1 requires HIF4_G64"); }
+    if (shape.size() != 2 || shape[0] == 0 || shape[1] == 0 || (shape[1] % 64) != 0) {
+        throw ArtifactError("hif4-g64-v1 requires rank-2 shape with K divisible by 64");
+    }
+    Hif4G64Geometry out;
+    out.rows              = shape[0];
+    out.columns           = shape[1];
+    out.code_plane_bytes  = checked_mul(out.rows, out.columns / 2, "HiF4 code bytes");
+    out.meta_plane_offset = align_up(out.code_plane_bytes, kTensorAlignment, "HiF4 meta offset");
+    out.meta_plane_bytes  = checked_mul(out.rows, (out.columns / 64) * 4, "HiF4 meta bytes");
+    out.encoded_bytes     = checked_add(out.meta_plane_offset, out.meta_plane_bytes, "HiF4 encoded size");
     return out;
 }
 

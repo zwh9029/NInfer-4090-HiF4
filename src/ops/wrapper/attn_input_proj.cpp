@@ -7,6 +7,7 @@
 #include "ops/attn_input_proj/w8/w8_attn_input_plan.h"
 #include "ops/linear/fp8/fp8_config.h"
 #include "ops/linear/fp8/fp8_format.h"
+#include "ops/linear/hif4/hif4_dispatch.h"
 #include "ops/linear/nvfp4/nvfp4_config.h"
 #include "ops/linear/nvfp4/nvfp4_format.h"
 
@@ -129,6 +130,11 @@ void dispatch_single_parent(const Tensor& x, const Weight& weight, Tensor& q, Te
         detail::nvfp4_attn_input_dispatch(x, weight, q, gate, k, v, policy, workspace, stream);
         return;
     }
+    if (weight.qtype == QType::HIF4_G64) {
+        if (!workspace) { throw std::invalid_argument("hif4 attn_input_proj: workspace required"); }
+        detail::hif4_attn_input_dispatch(x, weight, q, k, gate, v, policy, *workspace, stream);
+        return;
+    }
 
     if (weight.qtype == QType::FP8_E4M3FN_ROW_BF16S) {
         constexpr std::int32_t kHidden = 5120;
@@ -201,6 +207,8 @@ std::size_t attn_input_proj_workspace_capacity_bytes(QType parent_qtype, std::in
             throw std::invalid_argument("attn_input_proj workspace: unsupported FP8 profile");
         }
         return detail::fp8_attn_input_workspace_capacity_bytes(policy, min_tokens, max_tokens);
+    case QType::HIF4_G64:
+        return detail::hif4_a8_workspace_capacity_bytes(max_tokens, input_rows);
     case QType::W8G32_F16S:
         if (parent_rows != 9216 || input_rows != 2048 || policy != LinearPolicy::A16Only) {
             throw std::invalid_argument("attn_input_proj workspace: unsupported W8 profile");
