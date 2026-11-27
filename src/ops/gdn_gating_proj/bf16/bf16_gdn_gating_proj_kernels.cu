@@ -346,8 +346,8 @@ bool launch_bf16_prefill_mma(Bf16GdnGatingTokenVariant variant, const Tensor& x,
         // kernel instance, so it is queried once per instance, like the attribute above, not
         // twice per launch. Full and Predicated are separate instances with their own register
         // counts, so each launch is sized by the residency of the variant it runs.
-        const auto resident_tiles = [&](auto full_tokens) -> std::int64_t {
-            constexpr bool FullTokens = decltype(full_tokens)::value;
+        const auto resident_tiles = [&]<bool FullTokens>(std::integral_constant<bool, FullTokens>)
+            -> std::int64_t {
             static const int resident_per_sm = [=] {
                 auto kernel =
                     bf16_gdn_gating_proj_gemm_mma_kernel<Geometry, SplitK, FullTokens, Warps,
