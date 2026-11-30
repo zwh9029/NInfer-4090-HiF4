@@ -1,460 +1,248 @@
-# NInfer-4090
+# NInfer-4090-HiF4
 
-NInfer-4090 runs **Qwen3.8-27B** on one 24 GB NVIDIA GeForce RTX 4090. It is an `sm_89` port of
-[NInfer-3090](https://github.com/Don-Chad/ninfer-3090), which derives from
-[Neroued/ninfer](https://github.com/Neroued/ninfer), a specialized C++20/CUDA inference engine.
-The engine loads the official groupwise `.ninfer` artifact, serves OpenAI- and
-Anthropic-compatible APIs, and supports paged KV, compatible-prefix reuse, CUDA Graphs, MTP
-speculative decoding, reasoning-effort control, and ReplaySSM state transactions.
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![CUDA: sm_89](https://img.shields.io/badge/CUDA-sm__89-green.svg)](https://developer.nvidia.com/cuda-zone)
+![Branch: NInfer-4090-HiF4](https://img.shields.io/badge/branch-NInfer--4090--HiF4-purple.svg)
 
-This fork targets `sm_89` on Linux and native Windows (MSVC + CUDA, vcpkg-managed
-dependencies). Blackwell-only NVFP4/W4A4 execution is unavailable; the engine uses the same
-groupwise-int path as the 3090 base. The Windows path is built and validated on the RTX 4090
-(VS 2026 + CUDA 13.3, `CMAKE_CUDA_ARCHITECTURES=89`); the Qwen3.6-35B-A3B target is inherited
-but untested on the RTX 4090.
+> 语言：中文 | [English](README_EN.md)
 
-## Measured results on the RTX 4090
+本仓库是 [sergiuszm/ninfer-4090](https://github.com/sergiuszm/ninfer-4090) 的 fork，在 `NInfer-4090-HiF4`
+分支上为 **Qwen3.8-27B** 增加了 **HiF4（HiFloat4, G=64）+ FP8 + MTP/DFlash2** 权重路径，并针对
+大 token prefill 调整了 HiF4 Tensor Core 管线。引擎主体沿用上游：paged KV、兼容前缀复用、
+CUDA Graphs、推测解码、推理强度控制、OpenAI / Anthropic 兼容 API、ReplaySSM 等能力均来自上游版本。
 
-Conditions: single request, greedy decoding, CUDA Graphs on, INT8 KV, `--prefill-chunk 1024`,
-official 16.96 GiB Qwen3.8-27B artifact. The code-generation decode row and the prefill rows
-are measured from the `ninfer-serve` `/metrics` counters (computed prefill only); the other
-decode rows use the `ninfer` CLI.
+> 仓库只包含源码与转换工具，不包含模型权重或量化中间产物。上游引擎的完整文档与基准请以
+> [上游 README](https://github.com/sergiuszm/ninfer-4090#readme) 为准。
 
-| Test | Result |
+## 目录
+
+- [分支内容](#分支内容)
+- [环境要求](#环境要求)
+- [快速开始](#快速开始)
+- [从源码构建](#从源码构建)
+- [模型与量化](#模型与量化)
+- [模型权重包与评测](#模型权重包与评测)
+- [性能数据](#性能数据)
+- [已知限制](#已知限制)
+- [参考资料与引用](#参考资料与引用)
+- [致谢与许可证](#致谢与许可证)
+
+## 分支内容
+
+本分支基于上游 `7f47a622`（`origin/rtx4090-port`），在其上叠加三个提交：
+
+| Commit | 内容 |
 |---|---|
-| Decode, code generation, MTP3 | **148.6 tok/s** at 81.0% draft acceptance |
-| Decode, bench corpus, MTP3 | 106.5 tok/s at 48.7% acceptance |
-| Decode, no speculation | 50.5 tok/s |
-| Decode at 128K depth, no speculation | 39.6 tok/s |
-| 64K needle-in-a-haystack | exact answer, 1,849 tok/s prefill |
-| 128K needle-in-a-haystack | exact answer, 1,561 tok/s prefill |
-| Vision, chart reading | 3 of 3 oracle facts, 22 ms vision tower |
-| Ops test suite | 78 of 78 runnable tests pass on `sm_89` |
+| `9f43dde2` | HiF4 FP8 MTP DFlash2 基线移植：新增 HiF4 G64 kernel、artifact 布局、绑定与转换脚本 |
+| `2bcab133` | 大 token prefill 优化：调整 large-T MMA tile schedule，并用 `cp_async` 预取 weight meta |
+| `1d4d3ef8` | 修复 MSVC 17.4 对 constexpr lambda 捕获的严格检查，仅影响编译 |
 
-MTP acceptance, and with it the decoded rate, tracks how predictable the output is: structured
-code accepts about 81% of draft tokens, the mixed bench corpus about 49%.
+主要实现位于 `src/ops/linear/hif4/`：HiF4 权重以 `hif4-g64-v1` 布局存放在 NInfer v2 artifact 中，
+kernel 在寄存器中把每 64 个权重解包为**位精确的 FP8 E4M3**，以 `mma.sync.m16n8k32` 在
+sm89 Tensor Core 上执行，并折叠 E6M2 scale；激活按 token 量化为 FP8 E4M3，输出为 BF16。
+该路径已接入 linear、linear_add、linear_swiglu、attn_input_proj 和 gdn_input_proj。
 
-The shipping default has since moved from INT8 KV to the E8 4-bit KV mode, which serves the
-model's full native 262,144-token context on this card. Retrieval stays exact through 260K
-(single-needle, 5-needle, and exact-code-detail probes), MTP acceptance at depth is unchanged,
-and the costs against the INT8 numbers above are a 5.7% decode tax and 1-2% of prefill; see
-[Quick start](#text-only-full-262k-native-context-e8-4-bit-kv-default) for the measured deltas.
+配套的转换脚本位于 `tools/convert/qwen3.8-27b/`：
 
-For scale: llama.cpp on the same card decodes the Qwen3.8-27B `UD-Q4_K_XL` GGUF at about
-46 tok/s in a 144K-context configuration where the MTP buffers do not fit. The upstream engine
-on an RTX 5090 measures 172 tok/s on the same code-generation prompts with a 400 W power cap
-(the upstream README quotes about 200), so this card lands within 14% of it under MTP.
+- `pack_hif4_fp8.py` — 打包 HiF4 + FP8 基础 artifact
+- `pack_hif4_fp8_mtp.py` — 打包带 MTP 的版本
+- `append_dflash2_hif4.py` — 追加 DFlash2 companion 权重
 
-### Depth sweep against llama.cpp
+**版本说明**：Windows 发布包 `ninfer-qwen38-hif4-windows-x64-0.6.1-hif4-sm89.zip` 中的可执行文件
+是在 `2bcab133` 状态下构建的（构建时间早于 `1d4d3ef8`）；后者只修复编译问题，不改变推理数值。
+仓库根目录的 `VERSION` 文件仍沿用上游的 `0.6.1-rtx3090`，发布包命名以 `-0.6.1-hif4-sm89` 为准。
 
-Both engines were measured on the same card. llama.cpp build 10358 ran `llama bench` on the
-`UD-Q4_K_XL` GGUF (16.68 GiB) with q8_0 KV cache, flash attention, and `-ub 1024 -b 4096`,
-which matches its deployed configuration, on 2026-08-15. The NInfer side was re-measured on
-2026-08-17 on the deployed E8 262K configuration through the `/metrics` counters; the
-llama.cpp configuration did not change between the dates. Two caveats: the artifacts differ
-by about 2% in size, and `llama bench` is a bare kernel loop while the NInfer numbers
-include the full server path.
+## 环境要求
 
-Marginal rates at depth:
+- **GPU**：RTX 4090 / 4090D / 4080 等 Ada 架构显卡，24 GB 显存，计算能力 `sm_89`。CUDA 架构硬性锁定为 89。
+- **系统**：Windows 11 x64（发布包路径）；Linux / Docker 路径沿用上游说明。
+- **源码构建**：CMake、Ninja、vcpkg（`x64-windows`）、Visual Studio 2022 + CUDA 12.9。
+  本分支的 Windows 发布包即在该组合下编译（MSVC 14.34 / CUDA 12.9）；上游基线与 VS 2026 + CUDA 13.3 兼容。
+- **模型**：约 21 GB 的 `qwen38_hif4_fp8_mtp_dflash2.ninfer`，需自行准备，不随仓库或发布包分发。
+- **运行库**：Windows 上需安装 [VC++ 2022 x64 运行库](https://aka.ms/vs/17/release/vc_redist.x64.exe)；
+  发布包已附带 curl / ffmpeg / zlib 等 DLL。
 
-| Depth | llama.cpp pp2048 | llama.cpp tg32 | NInfer decode, no speculation |
-|---:|---:|---:|---:|
-| 0 | 3,024 tok/s | 45.9 tok/s | 50.4 tok/s |
-| 32K | 2,327 | 42.0 | - |
-| 64K | 1,866 | 38.6 | - |
-| 128K | 1,336 | 33.1 | 42.1 |
-| 256K | no entry | no entry | 36.6 |
+## 快速开始
 
-Wall time to prefill one full prompt (llama.cpp integrated from the marginal rates, NInfer
-measured):
+### Windows 发布包
 
-| Prompt | llama.cpp | NInfer |
-|---:|---:|---:|
-| 32K | 12.5 s (2,630 tok/s) | 14.5 s (2,027 tok/s) |
-| 64K | 28.3 s (2,317 tok/s) | 31.7 s (1,857 tok/s) |
-| 128K | 70.4 s (1,862 tok/s) | 74.5 s (1,581 tok/s) |
-| 192K | no entry | 127.9 s (1,381 tok/s) |
-| 256K | no entry | 191.7 s (1,228 tok/s) |
+解压发布包，把 `qwen38_hif4_fp8_mtp_dflash2.ninfer` 放在同一目录，然后双击：
 
-The llama.cpp prefill lead narrows with depth. Server-measured, it prefills a 64K prompt in
-28.7 s against 31.7 s (a 10% lead) and a 128K prompt in 71.6 s against 74.5 s (4%); the
-server path costs llama.cpp 2-4% over the bare-loop estimates above. Everything past its
-144K ceiling is NInfer-only. Decode inverts the shallow picture. NInfer leads by 10%
-shallow and by 27% at 128K without speculation, and the MTP3 gap grows with depth:
+- `run-qwen38-hif4.bat` — 174,848 token 上下文，单并发
+- `run-qwen38-hif4-8k.bat` — 8K 上下文 × 4 并发
 
-| Workload | llama.cpp `draft-mtp` | NInfer MTP3 (E8) |
-|---|---:|---:|
-| Code, shallow | 118.8 tok/s at 85.9% acceptance | 142.9 tok/s at 78.0% |
-| Prose, 64K depth | 55.5 tok/s at 45.3% | 86.1 tok/s at 42.3% |
-| Prose, 128K depth | 42.3 tok/s at 45.4% | 77.5 tok/s at 41.6% |
-| Prose, 256K depth | no entry | 65.4 tok/s at 41.1% |
-| Code, 256K depth | no entry | 91.2 tok/s at 72.1% |
+也可以把 `.ninfer` 文件拖到脚本上运行。服务启动后，OpenAI 兼容 API 地址为
+`http://127.0.0.1:8080/v1`，加载 21 GB 权重并建立 CUDA Graph 通常需要 1–2 分钟。
 
-The NInfer rows in this table use the 2026-08-17 generated corpora; acceptance on them runs
-a few points below the 2026-08-15 payloads (code 78% against 81%), which accounts for the
-difference from the headline 148.6 tok/s. The llama.cpp MTP rows required a reduced
-131,584-token context; the draft buffers push VRAM
-to 23.8 of 24 GiB, and the deployed 144K llama.cpp configuration cannot fit them at all.
-NInfer serves 172,032 tokens with MTP in the same VRAM at INT8 KV, and the full native
-262,144 with the E8 4-bit KV default. Acceptance matches per content type, so the decode gap
-is engine time, not draft quality.
+脚本实际执行的命令如下，便于自定义：
 
-Full configurations, method, and raw numbers:
-[NInfer against llama.cpp](docs/llamacpp-comparison.md).
-
-## Quick start (Linux)
-
-Requirements: an RTX 4090, a recent NVIDIA driver, Docker with the NVIDIA Container Toolkit.
-
-Build the image and download the model once:
-
-```bash
-docker build --tag ninfer-4090:sm89 .
-NINFER_MODEL_DIR="$PWD/models" bash scripts/download-qwen38.sh
+```bat
+ninfer-serve.exe qwen38_hif4_fp8_mtp_dflash2.ninfer ^
+  --host 127.0.0.1 --port 8080 --model-id qwen3.8-27b ^
+  --max-context 174848 --kv-capacity 174848 ^
+  --max-concurrency 1 --max-pending-requests 2 --pending-timeout-ms 86400000 ^
+  --prefill-chunk 2048 --kv-dtype rk4v4-e8 --spec dflash2 --draft-tokens 7
 ```
 
-Then start one of the three profiles. The API is available at `http://127.0.0.1:8080/v1`.
-
-The profiles as written run one generation slot. `--max-concurrency 2` is measured
-and worthwhile on the 4090: the second lane costs about 390 MiB (state pools plus a
-doubled CUDA-graph allowance) while the KV page pool stays shared, so a lone session
-still uses the full context; single-stream decode is unregressed and two sessions
-decode batched at roughly 1.5x aggregate throughput, each lane keeping its own
-resident prefix. Prefill still serializes across lanes, so a deep cold prefill
-delays the other lane's first token.
-
-When clients edit recent conversation history (a re-serialized reply, tool results
-folded into the previous turn, an updated agent memory block), the server proposes a
-private long anchor at each of the last N message boundaries of every prompt
-(`--auto-long-anchors N`, on by default at the `--max-long-anchors-per-continuation`
-cap of 2) and re-prefills from the anchor below the edit instead of from zero.
-Coverage reaches back exactly as many message boundaries as the retention cap:
-when the anchor set is full the shallowest is evicted, so an edit deeper than the
-cap still re-prefills from zero. Raise `--max-long-anchors-per-continuation` and
-`--auto-long-anchors` together for deeper reach; each retained anchor holds one GDN
-state image (about 147 MiB of host memory on Qwen3.8-27B), so size `--host-state-slots`
-for `continuations x (2 + anchors)`. The old `--turn-checkpoints` ring is retired
-and ignored; see [docs/turn-checkpoint-ring.md](docs/turn-checkpoint-ring.md).
-
-Extra requests beyond the slots wait in the admission queue, and the queue deadline
-defaults to 30 seconds. A deep prefill can hold a slot longer than that, so
-parallel agent clients would fail with `request_queue_timeout`. The
-`--pending-timeout-ms 600000` line raises the deadline to 10 minutes. On a
-streaming request the timeout arrives as an in-band SSE error event after HTTP 200;
-a client that does not parse error events sees a stream that ends without a
-`finish_reason`. See [docs/serving.md](docs/serving.md) for the full queue
-contract.
-
-### Text-only, full 262K native context (E8 4-bit KV, default)
-
-The E8 Conway-Sloane lattice KV mode (`rk4v4-e8`, ported from
-[UDPSendToFailed/ninfer-4090](https://github.com/UDPSendToFailed/ninfer-4090); see
-[the fork comparison](docs/udp-fork-comparison.md)) fits the model's entire native
-262,144-token context on 24 GB with 1.4 GiB to spare:
-
-```bash
-docker run --rm --gpus all --publish 8080:8080 \
-  --volume "$PWD/models:/workspace/models:ro" \
-  ninfer-4090:sm89 \
-  ninfer-serve models/qwen3_8_27b.ninfer \
-  --host 0.0.0.0 --port 8080 \
-  --max-context 262144 --kv-capacity 262144 \
-  --max-concurrency 1 --max-pending-requests 16 \
-  --pending-timeout-ms 600000 \
-  --prefill-chunk 1024 --kv-dtype rk4v4-e8 \
-  --spec mtp --draft-tokens 3 --lm-head-draft \
-  --preserve-thinking
+```bat
+ninfer-serve.exe qwen38_hif4_fp8_mtp_dflash2.ninfer ^
+  --host 127.0.0.1 --port 8080 --model-id qwen3.8-27b ^
+  --max-context 8192 --kv-capacity 32768 ^
+  --max-concurrency 4 --max-pending-requests 32 ^
+  --prefill-chunk 2048 --kv-dtype rk4v4-e8 --spec dflash2 --draft-tokens 7
 ```
 
-Measured against INT8 KV on this build: identical MTP acceptance at 111K depth
-(78.8% vs 78.4%), a 5.7% decode tax (126.6 vs 134.2 tok/s on a shallow greedy code
-probe), prefill within 1-2% at matched depth, and exact single-needle, 5-needle, and
-code-detail retrieval through 260K tokens.
+`--kv-dtype rk4v4-e8` 是压缩 KV 格式；遇到兼容性问题可退回 `--kv-dtype int8`，但显存占用会明显上升。
+显存不足时优先降低 `--max-context` 和 `--kv-capacity`。
 
-### Text-only, 168K context (INT8 KV, maximum precision)
+### CLI 与 API
 
-```bash
-docker run --rm --gpus all --publish 8080:8080 \
-  --volume "$PWD/models:/workspace/models:ro" \
-  ninfer-4090:sm89 \
-  ninfer-serve models/qwen3_8_27b.ninfer \
-  --host 0.0.0.0 --port 8080 \
-  --max-context 172032 --kv-capacity 172032 \
-  --max-concurrency 1 --max-pending-requests 16 \
-  --pending-timeout-ms 600000 \
-  --prefill-chunk 1024 --kv-dtype int8 \
-  --spec mtp --draft-tokens 3 --lm-head-draft \
-  --preserve-thinking
+```bat
+ninfer.exe qwen38_hif4_fp8_mtp_dflash2.ninfer --spec dflash2 --draft-tokens 7
+ninfer-perplexity.exe --help
 ```
 
-### With vision, full 262K context (E8 4-bit KV)
+服务端点、请求字段、推理强度与流式响应约定见上游文档：
+[HTTP serving](https://github.com/sergiuszm/ninfer-4090/blob/rtx4090-port/docs/serving.md)、
+[CLI](https://github.com/sergiuszm/ninfer-4090/blob/rtx4090-port/docs/cli.md)。
 
-The vision scratchpad defaults to 8192 tokens (`--vision-max-tokens`, ported from
-the same fork as the E8 KV modes) instead of the former hardcoded 32768. The
-smaller scratchpad frees about 1.5 GiB, so the full native context fits next to
-vision on 4-bit keys:
+## 从源码构建
 
-```bash
-docker run --rm --gpus all --publish 8080:8080 \
-  --volume "$PWD/models:/workspace/models:ro" \
-  ninfer-4090:sm89 \
-  ninfer-serve models/qwen3_8_27b.ninfer \
-  --host 0.0.0.0 --port 8080 \
-  --max-context 262144 --kv-capacity 262144 \
-  --max-concurrency 1 --max-pending-requests 16 \
-  --pending-timeout-ms 600000 \
-  --prefill-chunk 1024 --kv-dtype rk4v4-e8 \
-  --spec mtp --draft-tokens 3 --lm-head-draft \
-  --vision --preserve-thinking
+Windows（PowerShell）：
+
+```powershell
+$vcpkgToolchain = 'C:\path\to\vcpkg\scripts\buildsystems\vcpkg.cmake'
+
+cmake -S . -B build-windows -G 'Visual Studio 17 2022' -A x64 `
+  -DCMAKE_TOOLCHAIN_FILE="$vcpkgToolchain" `
+  -DVCPKG_TARGET_TRIPLET=x64-windows `
+  -DCMAKE_CUDA_ARCHITECTURES=89
+cmake --build build-windows --config Release --parallel
 ```
 
-The vision tower encodes one image at a time, so the scratchpad bounds the size
-of each image, not the number of images or the conversation depth. One
-1024x1024 image costs 1026 vision tokens, and the default admits a single image
-of up to about 2880x2880 pixels. All images in one request share the upstream
-aggregate budget of `min(--max-context, 32768)` vision tokens. Agent clients
-send every earlier image again with each turn, so that aggregate is what a long
-conversation with screenshots uses up. The server rejects an image over the
-scratchpad, or a request over the aggregate, with `media_budget_exceeded`
-before the request reaches the encoder. For large single images or dense video,
-raise the limit with `--vision-max-tokens`. Each additional 1024 tokens of
-scratchpad costs about 62 MiB of VRAM.
+根目录的 `build-win.bat`、`ninja-build.bat`、`test-*.bat` 是开发时使用的本地辅助脚本，
+内含本机绝对路径，直接运行前请按你的环境修改。Linux / Docker 构建说明见
+[上游 README](https://github.com/sergiuszm/ninfer-4090#readme)。
 
-### The tradeoff
+## 模型与量化
 
-KV precision, vision, and maximum context trade against each other on a 24 GB card:
+HiF4 artifact 由外部量化流程生成：先得到每层权重的 HiF4 codes/meta 与 FP8 scale，再由转换脚本
+封装为 NInfer v2 容器。脚本中的 `MODEL_DIR`、`QUANT_DIR`、`OUT_PATH` 目前是示例绝对路径
+（如 `/root/autodl-tmp/...`），使用前需要按实际目录修改；仓库不提供量化输入或成品模型。
 
-| Profile | KV mode | Context | KV runtime | Startup slack |
-|---|---|---:|---:|---:|
-| Text-only, MTP3 | `rk4v4-e8` | 262144 (256K) | 5.08 GiB | 1.37 GiB |
-| Text-only, MTP3 | `rk2v4-e8` | 262144 (256K) | 4.01 GiB | 2.43 GiB |
-| Text-only, MTP3 | `int8` | 172032 (168K) | 6.31 GiB | 136 MiB |
-| With `--vision`, MTP3 | `rk4v4-e8` | 262144 (256K) | 5.41 GiB | 780 MiB |
-| With `--vision` (32K scratchpad), MTP3 | `rk2v4-e8` | 262144 (256K) | 5.85 GiB | 329 MiB |
-| With `--vision` (32K scratchpad), MTP3 | `rk4v4-e8` | 212992 (208K) | 6.06 GiB | 108 MiB |
-| With `--vision` (32K scratchpad), MTP3 | `int8` | 98304 (96K) | - | ~1 GiB |
+运行 HiF4 权重时请显式指定 `--kv-dtype rk4v4-e8` 与 `--spec dflash2 --draft-tokens 7`；
+DFlash2 支持 1–15 个 draft token，7 是发布配置。上游的 INT8 / E8 KV 与 MTP3 配置针对原始
+artifact，与本分支的 HiF4 artifact 不可直接互换。
 
-262,144 is the model's own context limit, so `rk2v4-e8` (2-bit keys, 96.2% cosine)
-buys no additional context over `rk4v4-e8` in the text-only profile - only slack.
-That slack is what pays for vision. With the former hardcoded 32,768-token vision
-scratchpad, vision cost about 2.1 GiB (1.83 GiB of runtime buffers plus a
-0.28 GiB tower): INT8 could only afford it at 96K, 4-bit keys topped out at
-212992, and only 2-bit keys fit the full 262,144. The default 8192-token
-scratchpad cuts the cost to about 0.6 GiB, and the full native 262,144 now fits
-alongside vision on 4-bit keys with 780 MiB of slack. The vision
-modes answer a two-swatch color oracle exactly at temperature 0, including with
-the image buried under 52,700 tokens of text on `rk2v4-e8`. `rk2v4-e8` also passes
-the text retrieval gates (single-needle at 260K, 5-needle at 118K, exact code
-details at 168K) at a 10% decode tax (120.5 tok/s on the shallow code probe). The
-INT8 text-only ceiling is near 176K: 172032 starts, and 196608 is rejected at
-startup with a byte-exact deficit. The server validates memory before it listens,
-so an oversized context fails fast instead of at request time.
+## 模型权重包与评测
 
-For a native build, follow the [Linux build guide](docs/rtx-3090-linux.md) with
-`CMAKE_CUDA_ARCHITECTURES=89` (the default in this fork). The build requires CUDA 12.8 or newer,
-GCC 13, and CMake 3.28 or newer; the Docker image builds with CUDA 13.1.
+量化后的成品权重发布在 ModelScope：
+[Qwen3.8-27B-HiF4-FP8-MTP-DFlash2](https://www.modelscope.cn/models/zwh9029/Qwen3.8-27B-HiF4-FP8-MTP-DFlash2)。
+该单文件 artifact 内置 tokenizer、聊天模板、64 层主体权重和 DFlash2 / MTP 草稿模型；
+**模型原生上下文上限为 262,144 tokens**。
 
-## What this fork changes
+量化方法：使用 320×8192 校准集，按敏感度在 17 GiB 预算内混合分配 HiF4 G64 与 FP8 E4M3
+（71 个 FP8 张量 + 187 个 HiF4 张量）；HiGPTQ 做 G=64 groupwise Cholesky 误差补偿，
+相对误差均值由 RTN 的 0.0705 降至 0.0454；DFlash2 草稿权重保留更高精度，
+最终打包为 NInfer v512 容器（约 20.9 GB，SHA256 `7d927b46…38aaec42f`）。
 
-- **`sm_89` retarget.** The CMake architecture pin, the runtime compute-capability check, and the
-  NVFP4 stub gate now select `sm_89`. Most SM86 kernel schedules run unmodified on Ada; the
-  INT8 attention prefill schedule is retuned (below).
-- **Ada-retuned INT8 attention prefill.** The SM120 schedule spills registers on Ada and pays the
-  consumer half-rate penalty for f32-accumulate HMMA. Arch-gated for `sm_89`: the full
-  128-register budget, eight paired producer warps over `Bc` column halves with one named-barrier
-  exchange per key tile, byte-permute V dequantization (bit-identical), and fp16-accumulated PV
-  tiles folded into the fp32 running accumulator each tile. The kernel gains 30% at 64K depth
-  (109 to 143 TFLOP/s on the `d256-h24-kv4` INT8 append shape); serve prefill gains 5-7% at
-  88K-128K. Needle-in-a-haystack retrieval stays exact at both depths and all 84 suite tests
-  pass, which bounds the fp16-accumulation numerics change.
-- **Causal-tile partitioned key-block traversal.** Interior key blocks (wholly below the causal
-  diagonal for the whole CTA tile) run a separate instantiation of the key-block body: KV stages
-  with unconditional copies and the softmax drops its masking selects; boundary blocks keep the
-  exact masked path. The idea comes from the
-  [UDPSendToFailed fork](https://github.com/UDPSendToFailed/ninfer-4090) (c5f70526),
-  re-implemented inside the retuned schedule above. Kernel: 144 to 165 TFLOP/s at 32K-224K
-  context on the INT8 append shape (-12 to -13% latency), register count unchanged, bit-exact.
-  End-to-end this is bounded by the attention wall share of this hybrid-GDN model: about +1%
-  serve prefill at 51K on INT8 KV, within noise on the E8 modes, whose staging time is dominated
-  by lattice decode rather than the removed guards.
-- **`/v1/models` reports `context_window`.** Clients without access to a llama.cpp `/props` or a
-  vLLM `max_model_len` can size prompts from the models payload.
-- **llama.cpp-compatible `timings` on chat completions.** Responses and final stream chunks carry
-  a top-level `timings` block (`prompt_n`/`predicted_n`, per-second rates, `ttft_ms`, `cache_n`,
-  `draft_n`/`draft_n_accepted`), so proxies such as llama-swap show per-request prefill and decode
-  rates, MTP draft acceptance, and prefix-cache hits. Contributed by the
-  [shantanusingh16 fork](https://github.com/shantanusingh16/ninfer-4090) of this repository.
-- **`GET /metrics`.** Prometheus counters under llama.cpp-compatible names
-  (`llamacpp:prompt_tokens_total`, `llamacpp:prompt_seconds_total`,
-  `llamacpp:tokens_predicted_total`, `llamacpp:tokens_predicted_seconds_total`,
-  `llamacpp:requests_processing`, `llamacpp:requests_deferred`), so existing scrapers read this
-  server without changes. Processing/deferred occupancy is reserved before prompt preparation
-  or engine submission and held through response release, so accepted work cannot disappear from
-  metrics while queued. Prompt tokens count only computed prefill; prefix-cache hits are excluded,
-  as in llama.cpp. Additional `ninfer:` series report request totals, prefix-cache hits, and MTP
-  draft/acceptance totals.
-- **`GET /slots`.** A llama.cpp-shaped slot table read from the engine's real lane state: busy
-  slots report their request's prompt and reused-prefix sizes, idle retained slots report the
-  resident session's depth and its identifying `session_digest`. Truthful per-slot attribution
-  holds at any `--max-concurrency`.
-- **Slot session save/restore.** `--slot-save-path DIR` (off by default) enables llama.cpp-style
-  `POST /slots/{id}?action=save|restore|erase`: one idle slot's complete resident session -
-  paged Text and MTP KV, GDN linear-attention state, rewrite checkpoint, long anchors, and
-  prefix identity - moves to or from disk, and a restored slot reuses the cache across server
-  restarts instead of re-prefilling (a 6.9k-token session restores in about 0.1 s against a
-  multi-second reprefill).
-  Sessions are identified by a stable `session_digest`; chat completions carry `id_slot` and the
-  digest next to `timings`, and `save`/`erase` accept an `if_digest` precondition checked
-  atomically, so a client always persists exactly the session it means. A restored session is
-  reusable from its endpoint, its rewrite checkpoint, or any retained long anchor; the GDN
-  state cannot rewind below the deepest retained checkpoint, and the DFlash backend is not
-  supported. Details in [docs/serving.md](docs/serving.md).
-- **Reuse-aware lane choice.** When prefix reuse ties (typically zero for a fresh session),
-  admission picks the lane whose occupation costs least to replace - an empty lane before any
-  retained session, then the shallowest - so a burst request no longer evicts a deep resident
-  session while a free lane exists.
-- **Automatic long anchors.** `--auto-long-anchors N` (default: the
-  `--max-long-anchors-per-continuation` cap) has the server propose a private long anchor at
-  each of the last N message boundaries of every prompt. Upstream's long anchors exist only
-  where a client places an explicit `PrivateLongAnchor` marker, which no OpenAI or Anthropic
-  request can express, so without this flag a rewrite deeper than the last assistant reply
-  has no reuse candidate at all and re-prefills from token zero. With it, the prompt restores
-  at the anchor below the edit. A full anchor set replaces its shallowest entry, so the
-  retained anchors track the most recent boundaries and coverage reaches back exactly the
-  cap: an edit deeper than `--max-long-anchors-per-continuation` boundaries still re-prefills
-  from zero, so raise the cap and this flag together (and `--host-state-slots` with them) for
-  deeper history. Measured on agent traffic, 94% of consecutive prompts are pure appends and
-  96.5% of the remaining history rewrites are two messages deep or less, so the default cap of
-  2 covers 99.8% of turns. The rare deeper edits replace the whole history from message one or
-  two, where no anchor can help. Anchors ride the existing catalog, pressure planner and slot
-  snapshots. This replaces the retired `--turn-checkpoints` ring
-  ([docs/turn-checkpoint-ring.md](docs/turn-checkpoint-ring.md)).
-- **Auto-save on eviction.** `--auto-save-evicted` (off by default, requires
-  `--slot-save-path`) spills an involuntarily evicted session - endpoint, rewrite checkpoint
-  and long anchors included - back to the slot file it was last saved to or restored from,
-  before the eviction destroys it. Rotating more sessions than slots then loses nothing: the
-  next restore recovers the session at its latest frontier. Explicit `erase` never auto-saves.
-  Two rules keep a spill from losing data. First, a slot file is bound to at most one slot at
-  a time: the most recent `save` or `restore` of a path owns it, and every other slot that held
-  the same path is unbound. A stale copy of a session, left behind when a restore retains its
-  source, therefore cannot write the file when it is evicted. Second, a spill never rolls a
-  file back: a spill with fewer tokens than the file already holds is refused and logged as
-  `slot auto-save SKIPPED`, while an explicit `save` always wins. Without these rules a
-  two-day-old copy of a live session once overwrote its 78k-token file, and the client resumed
-  the rolled-back state.
-- **Planner diagnostics in the request JSONL.** `--request-log-jsonl FILE` records, per
-  request, the reuse path the planner chose (`prefix_reuse_path`), the prefix tokens it reused,
-  and the materialization search behind the choice: `stop_reason`, `budget_exhausted`,
-  `selected_maximal_fallback`, `targets_evaluated`, and `best_reuse_prompt_tokens`, the most
-  reuse any candidate offered. That last field separates the two causes of a cold prefill. A
-  value of `0` means that no reuse candidate existed, so the cause sits upstream of the planner:
-  a missing anchor or a changed prefix. A large value beside `prefix_reuse_path=root` means
-  that a candidate existed and the planner rejected it, which points at the search itself.
-  `/metrics` carries only the llama.cpp-compatible subset, so this file is the only place these
-  fields appear. Field reference in [docs/serving.md](docs/serving.md).
-- **NVFP4-A4 test gating.** The A4 activation tests skip on hardware without FP4 tensor cores
-  instead of aborting. The full remaining suite passes on the RTX 4090.
-- **E8 lattice KV quantization (ported).** The `rk8v4`/`rk4v4`/`rk4v4-e8`/`rk2v4-e8` KV modes
-  and the 262K-to-1M visible-keys envelope lift from the
-  [UDPSendToFailed/ninfer-4090](https://github.com/UDPSendToFailed/ninfer-4090) sibling fork,
-  merged under this fork's retuned `sm_89` attention prefill schedule. The E8 codec verifies
-  bit-exactly against the upstream microbenchmark (96.155% / 98.678% cosine); their 1 GiB
-  CUDA-graph allowance bump was deliberately not taken (it would evict the INT8 168K profile).
-  Method and measurements in [docs/udp-fork-comparison.md](docs/udp-fork-comparison.md).
-- **Configurable vision scratchpad (ported).** `--vision-max-tokens` comes from the same fork
-  and sizes the vision encode workspace (default 8192 tokens, formerly hardcoded 32768). This
-  fork additionally wires the processor's single-item budget to the same limit, so an
-  over-limit image fails as `media_budget_exceeded` instead of reaching an undersized encoder.
-  The aggregate budget over all images in a request stays at upstream's 32768 tokens.
+### GPQA-Diamond 结果
 
-## Known limits on the RTX 4090
+在本地 RTX 4090（24 GB）上用 NInfer 服务完成 **GPQA-Diamond 全量 198 题**评测；
+每题**仅计一次有效结果**，不做多次采样或投票，KV cache 使用量化 `rk4v4-e8`：
 
-- Prefill trails llama.cpp by 16-24% on full 32K-128K prompts under matched conditions (see
-  the depth sweep above). The rate is flat across `--prefill-chunk` 1024 to 2688, so the
-  chunk size is not the lever. With the attention schedule retuned, the remaining gap sits in
-  the custom quantized GEMMs, which run about 10% below cuBLAS on Ada. Decode is where this
-  engine leads.
-- Keep `--prefill-chunk` at 2688 or below. This fork carries measured `sm_89` cooperative
-  residency tables (the former hard abort above chunk 1024 is fixed), and chunks through 2688
-  stay on split-K. Larger chunks route to the unsplit schedule, which is marginally less
-  accurate at its onset (about 1e-5 relative).
-- `--max-concurrency 2` is measured on the 4090 (see Quick start); higher lane counts are
-  untested here, and the published cohort results in the
-  [3090 base](https://github.com/Don-Chad/ninfer-3090) do not transfer directly.
-- Prefill is strictly serialized across lanes with no chunk-level interleaving, and decode
-  starves while any prefill runs: a short request submitted behind a 31k-token cold prefill
-  measured a 13.5 s first token. Concurrency pays off for decode and for per-lane resident
-  prefixes, not for prefill fairness.
-- The limits of the base engine apply: one process, one GPU, one model, bounded FIFO admission,
-  no multi-GPU execution, no weight offload.
+| 项目 | 本量化模型 | 原版 Qwen3.8-27B（官方） |
+|---|---|---|
+| 数据集 | GPQA-Diamond（198 题） | GPQA Diamond（官方榜单） |
+| 完成 / 计分 | **198 / 198** | — |
+| 正确 | **180 题** | — |
+| 准确率 | **90.91%（180/198）** | **89.2** |
+| KV cache | **量化：`rk4v4-e8`** | 未量化（BF16） |
+| 推理硬件 | 本地 RTX 4090（24 GB） | 官方集群 |
+| 评测方式 | 每题仅计一次有效结果，单样本 | 官方 pass@1 |
 
-## Artifact
+原版 89.2 来自 [Qwen 官方博客/模型卡](https://qwen.ai/blog?id=qwen3.8-flash-next&ref=cms.llms.blog)。
+两者在推理引擎、硬件、KV 精度与评测设置上均不同，**不是等条件对比**；略高分数不代表能力超越原版。
+评测协议：zero-shot CoT，选项随机打乱，提示词要求最后一行输出 `ANSWER: [LETTER]`；
+`temperature=1.0`、`top_p=0.95`、`top_k=20`、`min_p=0`、`seed=42`、`enable_thinking=true`、
+`max_tokens=122880`，单并发流式请求。198 题中 18 题答错、1 题长度截断、3 题未解析出答案，
+共生成 3,060,950 tokens。评测脚本与逐题结果见 ModelScope 仓库 `eval/gpqa-diamond/`。
 
-| Model | Artifact | Revision | Size | SHA-256 |
-|---|---|---|---:|---|
-| Qwen3.8-27B | [official NInfer groupwise artifact](https://huggingface.co/neroued/Qwen3.8-27B-NInfer) | `3526913004b1` (2026-08-14, container v2) | 16.96 GiB | `eec39564993d6e9c7d5e383382a760f093465c9d163ec9a1bd6b80199514bf3e` |
-| Qwen3.8-27B + DFlash2 weights | same repository | `dc370fb6295a` (2026-09-06, container v2) | 19.03 GiB | `0634abb07024221de141456cf04a42ab74b18bc38e1b781c6eb2e062a467eec3` |
+### 不同显存下的最大 KV 容量
 
-The download scripts fetch the pinned `3526913004b1` revision, which is the artifact this fork is
-validated with. The artifact is architecture-independent; the model card's RTX 5090 requirement
-describes the upstream engine, not the file. The `dc370fb6295a` revision adds the DFlash2 draft
-weights and loads on the same engine (`--spec dflash2 --draft-tokens 3` to use them).
+| GPU 显存 | 推荐 KV 格式 | 最大可部署 KV 容量 | 依据 |
+|---|---|---:|---|
+| 24 GB（RTX 4090 / 4090D / 4080） | `rk4v4-e8` | **262,144 tokens** | 本地实测：KV runtime 5.08 GiB、启动余量 1.37 GiB，见 `docs/udp-fork-comparison.md` |
+| 32 GB（如 RTX 5090） | `int8` 或 `rk4v4-e8` | **262,144 tokens** | 32 GB 可在 `int8` 下跑满原生上限，见 `docs/udp-fork-comparison.md`、`docs/maintainer/port-ledger.md` |
 
-**Do not download the `main` revision.** Since 2026-09-15 it is a container-v3 artifact with a
-maintained jinja chat template. This fork reads container v2 only and rejects v3 with
-`artifact magic is not NInfer v2`; v3 support arrives with the next upstream catch-up.
+262,144 是模型自身的位置编码上限，`rk2v4-e8` 只换取更多启动余量而不增加可用上下文。
+发布包中的 `run-qwen38-hif4.bat` 保守使用 174,848 tokens；如需用满 262,144，
+把 `--max-context` 与 `--kv-capacity` 同时设为 `262144`。
 
-## Reasoning effort
+## 性能数据
 
-Qwen3.8-27B has three trained reasoning depths plus an off switch. OpenAI Chat Completions
-accepts a top-level `reasoning_effort` field (`low`, `medium`, `xhigh`) and a top-level
-`enable_thinking` boolean; hidden reasoning returns separately as `message.reasoning_content`.
-Only those three levels are accepted, plus `none` to turn thinking off. `high`, `minimal`, and
-`max` are rejected as `reasoning_effort_not_supported`, so a client that offers a `high` setting
-must map it to `xhigh`. A token budget for reasoning is separate from the effort level. It is
-set only through the Anthropic Messages path (`thinking.budget_tokens`) or server-wide with
-`--default-thinking-budget N`; the OpenAI paths have no field for it. Without a budget,
-reasoning is bounded only by the request's `max_tokens`, which is what the model card
-recommends, and the `model_thinking_tokens` field of the request JSONL reads zero, because that
-counter runs only under a budget. The `chat_template_kwargs` request field of llama.cpp is not
-supported and is rejected. For the CLI, pass `--reasoning-effort` or `--no-thinking`. Sampling
-defaults come from the model card and switch with the thinking mode: `temperature=1.0`,
-`top_p=0.95`, `top_k=20` in thinking mode; `temperature=0.7`, `top_p=0.80`, `top_k=20`,
-`presence_penalty=1.5` in non-thinking mode.
+以下数字来自本分支 Windows 发布包 README 中记录的实测，非本 README 重新测量：
 
-## Serving APIs
+- 大 token prefill 相比 `9f43dde2` 基线提升约 **4%–8%**（kernel 级 15%–18%），输出与基线**位级一致**。
+- AutoDL RTX 4090D、174,848 context 配置：744 token 短输入 prefill 约 **1,952 tok/s**，
+  decode 约 **76–104 tok/s**（随上下文深度变化）。
 
-OpenAI Chat Completions, OpenAI Responses with streaming and local continuation state, Anthropic
-Messages, prompt-rendered function tools with parsed tool calls, compatible-prefix reuse, and
-JSONL request logs. See [HTTP serving](docs/serving.md) and [CLI usage](docs/cli.md).
+上游 README 另给出原始 Qwen3.8-27B artifact 在 RTX 4090 上的结果，例如 MTP3 代码生成
+148.6 tok/s、128K 大海捞针 1,561 tok/s prefill。两者模型 artifact 与量化格式不同，
+不能直接横向比较；复现实验时请保持 `--prefill-chunk`、`--kv-dtype`、并发数和上下文长度一致。
+基准工具与更详细的配置见 [bench/README.md](bench/README.md) 与
+[上游性能文档](https://github.com/sergiuszm/ninfer-4090/blob/rtx4090-port/docs/performance.md)。
 
-## Upstream and credits
+## 已知限制
 
-- [Neroued/ninfer](https://github.com/Neroued/ninfer) - the engine, developed for the RTX 5090
-  (`sm_120a`).
-- [Don-Chad/ninfer-3090](https://github.com/Don-Chad/ninfer-3090) - the SM86 compatibility layer,
-  ReplaySSM integration, and Qwen3.8 runtime support this fork builds on. Its
-  [v0.6.1 release notes](RELEASE_NOTES_0.6.1.md) describe the inherited state.
-- [UDPSendToFailed/ninfer-4090](https://github.com/UDPSendToFailed/ninfer-4090) - a sibling
-  RTX 4090 port from the same 3090 base. The rotated and E8-lattice KV-cache quantization
-  modes (`rk8v4`, `rk4v4`, `rk4v4-e8`, `rk2v4-e8`), the E8 codecs, and the 1M visible-keys
-  envelope are their work, cherry-picked here with authorship preserved. The full 262K
-  default profile exists because of it; see
-  [the fork comparison](docs/udp-fork-comparison.md).
-- [jram4/ninfer-4090](https://github.com/jram4/ninfer-4090) - an earlier RTX 4090 port of a July
-  2026 snapshot. Its Ada dispatch tuning targets a kernel organization that upstream has since
-  replaced, so this fork starts from the current 3090 base instead.
+- 仅支持 `sm_89`；3090（sm_86）、5090（sm_120）等显卡无法运行本分支发布的 Windows 二进制。
+- 沿用单进程、单 GPU、单模型的设计；长上下文 profile 使用单并发，prefill 在各 lane 间串行。
+- 发布包不包含模型文件；`tools/convert/...` 脚本需要外部量化输入，且路径为示例值。
+- 上游引擎的问题请反馈到 [sergiuszm/ninfer-4090](https://github.com/sergiuszm/ninfer-4090/issues)；
+  HiF4 分支特有的问题请在本 fork 中提出，并附上 commit、构建环境与完整启动参数。
 
-## Support
+## 参考资料与引用
 
-NInfer is a personal project that I develop out of interest. If you find it useful and would like
-to support its continued development, you can [support the project on Ko-fi](https://ko-fi.com/neroued).
+HiF4 相关的格式定义与量化方法来自以下论文和开源项目，本分支在其基础上适配到 NInfer 的
+sm89 FP8 / `mma.sync` 推理路径：
 
-Support is entirely voluntary. It is not a purchase or investment and does not come with financial
-returns, promised services or features, or a role in project decisions. The project's direction,
-priorities, technical choices, and release schedule remain independently determined by the
-maintainer.
+- **论文**：Yuanyong Luo et al., *HiFloat4 Format for Language Model Inference*, arXiv:2602.11287, 2026.
+  本分支使用的 G=64 分组、E6M2 基础 scale、E1_8 / E1_16 两级微指数、S1P2 元素编码，以及
+  HiGPTQ 量化校准方法，均出自该论文。
+  [arXiv](https://arxiv.org/abs/2602.11287) · [PDF](https://arxiv.org/pdf/2602.11287)
+- **官方量化库**：[GCC-HiFloat/HiFloat4-Quantization_Library](https://github.com/GCC-HiFloat/HiFloat4-Quantization_Library)
+  （Apache-2.0），提供 HiFloat4 在 CUDA / Ascend 上的量化与伪量化参考实现。
+- **同一实现的另一入口**：[global-computing-consortium/HiFloat4](https://github.com/global-computing-consortium/HiFloat4)
+  （含 `hif4_gpu` / `hifx4_npu` 目录），用于核对编码语义与转换流程。
+- **HiGPTQ**：论文中面向 HiF4 层次化块浮点结构的 GPTQ 改造；本分支不内置校准器，
+  转换脚本处理的是由该方法产出的量化权重。
 
-## License
+<details>
+<summary>BibTeX</summary>
 
-Apache License 2.0. See [LICENSE](LICENSE).
+```bibtex
+@misc{luo2026hifloat4formatlanguagemodel,
+      title={HiFloat4 Format for Language Model Inference},
+      author={Yuanyong Luo and Jing Huang and Yu Cheng and Ziwei Yu and Kaihua Tang and Xinda Ma and Xin Wang and Anping Tong and Guipeng Hu and Yun Xu and Mehran Taghian and Peng Wu and Guanglin Li and Yunke Peng and Tianchi Hu and Minqi Chen and Michael Bi Mi and Hu Liu and Xiping Zhou and Junsong Wang and Qiang Lin and Heng Liao},
+      year={2026},
+      eprint={2602.11287},
+      archivePrefix={arXiv},
+      primaryClass={cs.LG},
+      url={https://arxiv.org/abs/2602.11287},
+}
+```
+
+</details>
+
+如果还有其他被借鉴的仓库，请补充链接，我会一并写入本节。
+
+## 致谢与许可证
+
+本分支建立在上游工作之上，保持其贡献链：
+
+- [Neroued/ninfer](https://github.com/Neroued/ninfer) — 原始引擎（RTX 5090 / sm_120a）
+- [Don-Chad/ninfer-3090](https://github.com/Don-Chad/ninfer-3090) — SM86 兼容层、ReplaySSM 与 Qwen3.8 运行时
+- [sergiuszm/ninfer-4090](https://github.com/sergiuszm/ninfer-4090) — 本 fork 的直接上游（sm_89 移植）
+- [UDPSendToFailed/ninfer-4090](https://github.com/UDPSendToFailed/ninfer-4090) — 上游已合入的 E8 KV 等贡献
+
+本仓库沿用上游许可证：Apache License 2.0，详见 [LICENSE](LICENSE)。
